@@ -21,8 +21,11 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
+import org.springframework.core.SpringProperties;
 import org.springframework.core.convert.support.DefaultConversionService;
 import org.springframework.data.web.ProjectingJackson2HttpMessageConverterUnitTests.SampleInterface;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.context.request.ServletWebRequest;
 
 /**
  * Unit tests for {@link ProxyingHandlerMethodArgumentResolver}.
@@ -72,14 +75,68 @@ public class ProxyingHandlerMethodArgumentResolverUnitTests {
 		assertThat(resolver.supportsParameter(parameter)).isFalse();
 	}
 
+	@Test // GH-3495
+	void limitsCollectionSizeWhenBindingRequestParameters() throws Exception {
+
+		var request = new MockHttpServletRequest();
+		request.addParameter("names[1023]", "Spring");
+		request.addParameter("tags[100000]", "Spring");
+
+		var result = createProjection(resolver, request);
+
+		assertThat(result.getNames()).hasSize(1024);
+		assertThat(result.getTags()).isNullOrEmpty();
+	}
+
+	@Test // GH-3495
+	void considersConfiguredCollectionSizeLimit() throws Exception {
+
+		ProxyingHandlerMethodArgumentResolver resolver;
+
+		try {
+			SpringProperties.setProperty(ProxyingHandlerMethodArgumentResolver.COLLECTION_SIZE_LIMIT_PARAM, "10");
+			resolver = new ProxyingHandlerMethodArgumentResolver(() -> new DefaultConversionService(), true);
+		} finally {
+			SpringProperties.setProperty(ProxyingHandlerMethodArgumentResolver.COLLECTION_SIZE_LIMIT_PARAM, null);
+		}
+
+		var request = new MockHttpServletRequest();
+		request.addParameter("names[9]", "Spring");
+		request.addParameter("tags[10]", "Spring");
+
+		var result = createProjection(resolver, request);
+
+		assertThat(result.getNames()).hasSize(10);
+		assertThat(result.getTags()).isNullOrEmpty();
+	}
+
+	private static WithCollections createProjection(ProxyingHandlerMethodArgumentResolver resolver,
+			MockHttpServletRequest request) throws Exception {
+
+		var method = Controller.class.getMethod("with", WithCollections.class);
+		var parameter = new MethodParameter(method, 0);
+
+		return (WithCollections) resolver.createAttribute("param", parameter, null, new ServletWebRequest(request));
+	}
+
 	@ProjectedPayload
 	interface AnnotatedInterface {}
+
+	@ProjectedPayload
+	interface WithCollections {
+
+		List<String> getNames();
+
+		List<String> getTags();
+	}
 
 	interface UnannotatedInterface {}
 
 	interface Controller {
 
 		void with(AnnotatedInterface param);
+
+		void with(WithCollections param);
 
 		void with(UnannotatedInterface param);
 
