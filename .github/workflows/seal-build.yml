@@ -1,0 +1,94 @@
+# Seal build: mirrors the Jenkinsfile's "test: baseline (main)" (Java 17) and
+# "test: baseline (next)" (Java 21) stages, which run
+#   ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U
+# and uploads the release jar from the Java 17 leg.
+name: Seal Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: build (java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    env:
+      # Gradle Enterprise extension (.mvn/extensions.xml): no build-cache reuse
+      # (would restore surefire results from ge.spring.io instead of running tests)
+      # and no build-scan publishing.
+      MAVEN_ARGS: >-
+        -Dgradle.cache.local.enabled=false
+        -Dgradle.cache.remote.enabled=false
+        -Dscan=false
+        -Dcheckstyle.skip=true -Dspotbugs.skip=true -Dpmd.skip=true
+        -Denforcer.skip=true -Drat.skip=true -Dspotless.check.skip=true
+        -Djacoco.skip=true -Dspring-javaformat.skip=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U $MAVEN_ARGS -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U $MAVEN_ARGS
+          fi
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, re, xml.etree.ElementTree as ET
+
+          def assumption(classname, method):
+              # Surefire drops AssertJ assumption text ("AssumptionViolatedException: : "),
+              # so quote the assume* statement(s) from the test source as the skip reason.
+              path = 'src/test/java/' + classname.split('$')[0].replace('.', '/') + '.java'
+              if not os.path.exists(path):
+                  return None
+              src = open(path, encoding='utf-8').read()
+              m = re.search(r'void\s+' + re.escape(method) + r'\s*\(', src)
+              body = src[m.end():] if m else ''
+              body = re.split(r'@(?:Test|ParameterizedTest)\b', body)[0]
+              stmts = re.findall(r'assume\w*\([^;]*;', body, re.S) or re.findall(r'assume\w*\([^;]*;', src, re.S)
+              return ' '.join(' '.join(s.split()) for s in stmts) or None
+
+          total = fail = err = skip = 0
+          skipped = {}
+          for f in glob.glob('target/surefire-reports/TEST-*.xml'):
+              root = ET.parse(f).getroot()
+              total += int(root.get('tests', 0)); fail += int(root.get('failures', 0))
+              err += int(root.get('errors', 0)); skip += int(root.get('skipped', 0))
+              for tc in root.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = (s.get('message') or (s.text or '').strip() or 'no reason given by runner').splitlines()[0][:200]
+                      if not re.sub(r'[\w.]*AssumptionViolatedException|[\s:]', '', reason):
+                          src = assumption(tc.get('classname'), tc.get('name').split('(')[0])
+                          if src:
+                              reason = 'JUnit assumption not met on this JDK/input: ' + src
+                      skipped.setdefault(reason, []).append(f"{tc.get('classname')}#{tc.get('name')}")
+          print('=== Skipped tests by reason ===')
+          for reason, tests in sorted(skipped.items()):
+              print(f'[{len(tests)}] {reason}: ' + ', '.join(tests))
+          print(f'=== Surefire totals: tests={total} passed={total-fail-err-skip} failures={fail} errors={err} skipped={skip} ===')
+          EOF
+      - name: Upload jar
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-3.3.1.jar
+          if-no-files-found: error
